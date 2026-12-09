@@ -26,13 +26,15 @@ import certifi
 
 USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.2 (+https://github.com/pradsheth/mcp-servers)")
 NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
-# Public Overpass servers, tried in order until one answers. The main overpass-api.de
-# server discourages app traffic and blocks some clients, so it is not first.
+# Public Overpass servers, tried in order until one answers. After a success, later
+# searches start with the server that last worked. VK Maps is first because it has
+# no stated limits and answered reliably in real use; overpass-api.de discourages
+# app traffic and often times out, so it is last.
 # Override with OVERPASS_URL (one URL, or several separated by commas).
 DEFAULT_OVERPASS_URLS = (
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
 )
 OVERPASS_URLS = tuple(u.strip() for u in os.environ.get("OVERPASS_URL", "").split(",") if u.strip()) or DEFAULT_OVERPASS_URLS
 REFERER = "https://github.com/pradsheth/mcp-servers"
@@ -123,8 +125,31 @@ def _http_fetch(url: str, data: bytes | None = None, timeout: float | None = Non
     try:
         return json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        snippet = " ".join(body[:200].decode("utf-8", "replace").split())
-        raise FetchError(f"{host} returned something that isn't JSON: {snippet}") from e
+        text = body.decode("utf-8", "replace")
+        message = error_page_text(text)
+        # Overpass answers some errors (rate limits, timeouts, overload) with an
+        # HTML page and status 200. Those are worth retrying.
+        retryable = any(w in message.lower() for w in ("rate_limited", "timed out", "timeout", "too busy", "capacity", "try again"))
+        raise FetchError(f"{host} returned an error page instead of results: {message}", retryable=retryable) from e
+
+
+def error_page_text(text: str, limit: int = 300) -> str:
+    """Pull the readable message out of an HTML/XHTML error page (e.g. Overpass's)."""
+    import html as _html
+    import re
+
+    # Overpass puts its message in <p> elements; prefer those that mention an error.
+    paras = [" ".join(_html.unescape(re.sub(r"<[^>]+>", " ", p)).split())
+             for p in re.findall(r"<p[^>]*>(.*?)</p>", text, flags=re.S | re.I)]
+    paras = [p for p in paras if p]
+    errors = [p for p in paras if "error" in p.lower() or "remark" in p.lower()]
+    if errors or paras:
+        msg = " ".join(errors or paras)
+    else:
+        body = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", text)
+        msg = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", body)).split())
+    msg = msg.replace(" :", ":").replace(" .", ".")
+    return (msg or "(empty response)")[:limit]
 
 
 def _with_retry(fn: Callable[[], Any], attempts: int = 2, delay: float = 2.0) -> Any:
@@ -137,12 +162,20 @@ def _with_retry(fn: Callable[[], Any], attempts: int = 2, delay: float = 2.0) ->
             time.sleep(delay * (i + 1))
 
 
+_last_good_overpass: str | None = None
+
+
 def overpass_query(query: str, fetch: "Fetcher" = None, urls: tuple[str, ...] | None = None) -> dict[str, Any]:
     """Run an Overpass query, falling back to the next server when one fails."""
+    global _last_good_overpass
     fetch = fetch or _http_fetch
     payload = urllib.parse.urlencode({"data": query}).encode()
     errors = []
-    for url in urls or OVERPASS_URLS:
+    order = list(urls or OVERPASS_URLS)
+    if urls is None and _last_good_overpass in order:
+        order.remove(_last_good_overpass)
+        order.insert(0, _last_good_overpass)
+    for url in order:
         try:
             data = _with_retry(lambda: fetch(url, payload), attempts=2)
         except FetchError as e:
@@ -152,6 +185,8 @@ def overpass_query(query: str, fetch: "Fetcher" = None, urls: tuple[str, ...] | 
         if remark and "error" in remark.lower() and not data.get("elements"):
             errors.append(f"{urllib.parse.urlsplit(url).netloc}: {remark.strip()[:200]}")
             continue
+        if urls is None:
+            _last_good_overpass = url
         return data
     raise LookupError_("All OpenStreetMap search servers failed. " + " | ".join(errors))
 

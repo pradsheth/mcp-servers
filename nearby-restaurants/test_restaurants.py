@@ -155,11 +155,49 @@ class ErrorHandlingTests(unittest.TestCase):
 
     def test_non_json_body(self):
         resp = mock.MagicMock()
-        resp.__enter__.return_value.read.return_value = b"<html>Too busy</html>"
+        resp.__enter__.return_value.read.return_value = b"<html><body>Too busy, try again</body></html>"
         with mock.patch("urllib.request.urlopen", return_value=resp):
             with self.assertRaises(r.FetchError) as cm:
                 r._http_fetch("https://a.example/api")
-        self.assertIn("isn't JSON", str(cm.exception))
+        self.assertIn("a.example returned an error page instead of results: Too busy, try again", str(cm.exception))
+        self.assertTrue(cm.exception.retryable)
+
+    def test_overpass_xhtml_error_page_is_summarized(self):
+        page = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><meta http-equiv="content-type" content="text/html; charset=utf-8" lang="en"/><title>OSM3S Response</title></head>
+<body>
+<p>The data included in this document is from www.openstreetmap.org. The data is made available under ODbL.</p>
+<p><strong style="color:#FF0000">Error</strong>: runtime error: open64: 0 Success /osm3s_osm_base Dispatcher_Client::request_read_and_idx::rate_limited. Please check /api/status for the quota of your IP address. </p>
+</body></html>"""
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = page
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(r.FetchError) as cm:
+                r._http_fetch("https://overpass.private.coffee/api/interpreter", b"x")
+        msg = str(cm.exception)
+        self.assertIn("Error: runtime error", msg)
+        self.assertIn("rate_limited", msg)
+        self.assertNotIn("DOCTYPE", msg)
+        self.assertNotIn("ODbL", msg)
+        self.assertTrue(cm.exception.retryable)
+
+    def test_last_working_server_is_tried_first(self):
+        r._last_good_overpass = None
+        calls = []
+
+        def fetch(url, data):
+            calls.append(url)
+            if url != r.OVERPASS_URLS[-1]:
+                raise r.FetchError("down", retryable=False)
+            return OVERPASS
+
+        r.overpass_query("q", fetch)
+        calls.clear()
+        r.overpass_query("q", fetch)
+        self.assertEqual(calls, [r.OVERPASS_URLS[-1]])
+        r._last_good_overpass = None
 
     def test_overpass_falls_back_to_next_server(self):
         calls = []
