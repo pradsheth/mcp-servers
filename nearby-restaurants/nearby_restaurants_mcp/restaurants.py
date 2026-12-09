@@ -24,9 +24,19 @@ from typing import Any, Callable
 
 import certifi
 
-USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.1 (+https://github.com/pradsheth/mcp-servers)")
+USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.2 (+https://github.com/pradsheth/mcp-servers)")
 NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
-OVERPASS_URL = os.environ.get("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# Public Overpass servers, tried in order until one answers. The main overpass-api.de
+# server discourages app traffic and blocks some clients, so it is not first.
+# Override with OVERPASS_URL (one URL, or several separated by commas).
+DEFAULT_OVERPASS_URLS = (
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+)
+OVERPASS_URLS = tuple(u.strip() for u in os.environ.get("OVERPASS_URL", "").split(",") if u.strip()) or DEFAULT_OVERPASS_URLS
+REFERER = "https://github.com/pradsheth/mcp-servers"
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 ATTRIBUTION = "Data (c) OpenStreetMap contributors, ODbL. https://www.openstreetmap.org/copyright"
 
 DEFAULT_RADIUS_M = 1600  # about 1 mile
@@ -41,6 +51,14 @@ Fetcher = Callable[[str, bytes | None], Any]
 
 class LookupError_(Exception):
     """A user-facing error (bad input, place not found, service unavailable)."""
+
+
+class FetchError(LookupError_):
+    """An HTTP request to a map service failed. The message says which host and why."""
+
+    def __init__(self, message: str, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def make_ssl_context() -> ssl.SSLContext:
@@ -67,16 +85,66 @@ def _get_ssl_context() -> ssl.SSLContext:
 
 
 def _http_fetch(url: str, data: bytes | None = None, timeout: float = 30.0) -> Any:
-    req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    host = urllib.parse.urlsplit(url).netloc
+    headers = {"User-Agent": USER_AGENT, "Referer": REFERER, "Accept": "*/*"}
+    req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            body = resp.read()
     except urllib.error.HTTPError as e:
-        if e.code == 429:
-            raise LookupError_("The map service is rate limiting requests. Wait a minute and try again.") from e
-        raise LookupError_(f"The map service returned HTTP {e.code}. Try again shortly.") from e
-    except (urllib.error.URLError, TimeoutError) as e:
-        raise LookupError_(f"Could not reach the map service: {e}") from e
+        try:
+            detail = " ".join(e.read(300).decode("utf-8", "replace").split())
+        except Exception:
+            detail = ""
+        hint = {429: " (rate limited)", 406: " (request refused by the server's filters)", 504: " (server busy)"}.get(e.code, "")
+        msg = f"{host} returned HTTP {e.code} {e.reason}{hint}"
+        raise FetchError(msg + (f": {detail[:200]}" if detail else ""), retryable=e.code in RETRYABLE_STATUS) from e
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise FetchError(
+                f"{host}: TLS certificate check failed ({reason.verify_message}). "
+                f"CA bundle in use: {os.environ.get('SSL_CERT_FILE') or certifi.where()}. "
+                "If you're behind a company proxy, set SSL_CERT_FILE to its certificate.",
+                retryable=False,
+            ) from e
+        raise FetchError(f"{host}: could not connect ({reason})") from e
+    except (TimeoutError, OSError) as e:
+        raise FetchError(f"{host}: {type(e).__name__} ({e or 'timed out'})") from e
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        snippet = " ".join(body[:200].decode("utf-8", "replace").split())
+        raise FetchError(f"{host} returned something that isn't JSON: {snippet}") from e
+
+
+def _with_retry(fn: Callable[[], Any], attempts: int = 2, delay: float = 2.0) -> Any:
+    for i in range(attempts):
+        try:
+            return fn()
+        except FetchError as e:
+            if not e.retryable or i == attempts - 1:
+                raise
+            time.sleep(delay * (i + 1))
+
+
+def overpass_query(query: str, fetch: "Fetcher" = None, urls: tuple[str, ...] | None = None) -> dict[str, Any]:
+    """Run an Overpass query, falling back to the next server when one fails."""
+    fetch = fetch or _http_fetch
+    payload = urllib.parse.urlencode({"data": query}).encode()
+    errors = []
+    for url in urls or OVERPASS_URLS:
+        try:
+            data = _with_retry(lambda: fetch(url, payload), attempts=2)
+        except FetchError as e:
+            errors.append(str(e))
+            continue
+        remark = data.get("remark") if isinstance(data, dict) else None
+        if remark and "error" in remark.lower() and not data.get("elements"):
+            errors.append(f"{urllib.parse.urlsplit(url).netloc}: {remark.strip()[:200]}")
+            continue
+        return data
+    raise LookupError_("All OpenStreetMap search servers failed. " + " | ".join(errors))
 
 
 _geocode_lock = threading.Lock()
@@ -98,7 +166,7 @@ def geocode(location: str, fetch: Fetcher = _http_fetch) -> dict[str, Any]:
             time.sleep(wait)
         params = urllib.parse.urlencode({"q": location, "format": "jsonv2", "limit": 1})
         try:
-            results = fetch(f"{NOMINATIM_URL}?{params}", None)
+            results = _with_retry(lambda: fetch(f"{NOMINATIM_URL}?{params}", None), attempts=2)
         finally:
             _last_geocode = time.monotonic()
     if not results:
@@ -187,7 +255,7 @@ def find_places(
     origin = resolve_origin(location, latitude, longitude, fetch)
     types = ("restaurant",) + (("fast_food",) if include_fast_food else ()) + (("cafe",) if include_cafes else ())
     query = build_overpass_query(origin["latitude"], origin["longitude"], radius, types)
-    data = fetch(OVERPASS_URL, urllib.parse.urlencode({"data": query}).encode())
+    data = overpass_query(query, fetch)
     o = (origin["latitude"], origin["longitude"])
     places, seen = [], set()
     for el in data.get("elements", []):
@@ -237,3 +305,37 @@ def list_nearby_brands(**kwargs: Any) -> dict[str, Any]:
         "note": "Brands come from the OpenStreetMap 'brand' tag. Some chain locations may be untagged and counted as independent.",
         "attribution": ATTRIBUTION,
     }
+
+
+def check_services(fetch: Fetcher = _http_fetch) -> dict[str, Any]:
+    """Try each map service once and report what happened. For troubleshooting."""
+    import platform
+    import sys
+
+    report: dict[str, Any] = {
+        "python": f"{platform.python_implementation()} {sys.version.split()[0]} ({sys.executable})",
+        "platform": platform.platform(),
+        "ca_bundle": os.environ.get("SSL_CERT_FILE") or certifi.where(),
+        "proxy": {k: v for k, v in os.environ.items() if k.lower() in ("https_proxy", "http_proxy", "all_proxy")} or None,
+        "services": {},
+    }
+
+    def probe(name: str, fn: Callable[[], Any]) -> None:
+        t = time.monotonic()
+        try:
+            out = fn()
+            report["services"][name] = {"ok": True, "seconds": round(time.monotonic() - t, 2), "result": out}
+        except Exception as e:  # report everything, this is a diagnostic
+            report["services"][name] = {"ok": False, "seconds": round(time.monotonic() - t, 2), "error": f"{type(e).__name__}: {e}"}
+
+    probe("nominatim " + urllib.parse.urlsplit(NOMINATIM_URL).netloc,
+          lambda: fetch(f"{NOMINATIM_URL}?{urllib.parse.urlencode({'q': 'Austin, TX', 'format': 'jsonv2', 'limit': 1})}", None)[0]["display_name"])
+    q = build_overpass_query(30.2672, -97.7431, 300, ("restaurant", "fast_food"))
+    payload = urllib.parse.urlencode({"data": q}).encode()
+    for url in OVERPASS_URLS:
+        probe("overpass " + urllib.parse.urlsplit(url).netloc,
+              lambda url=url: f"{len(fetch(url, payload).get('elements', []))} places found")
+    report["all_ok"] = all(s["ok"] for s in report["services"].values())
+    report["search_will_work"] = list(report["services"].values())[0]["ok"] and any(
+        s["ok"] for k, s in report["services"].items() if k.startswith("overpass"))
+    return report

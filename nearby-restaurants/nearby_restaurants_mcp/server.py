@@ -86,7 +86,23 @@ def list_restaurant_brands_nearby(
     )
 
 
+@mcp.tool()
+def check_map_services() -> dict[str, Any]:
+    """Troubleshooting: test the connection to each OpenStreetMap service and report errors.
+
+    Use this if a search fails, and show the user the result.
+    """
+    return r.check_services()
+
+
 def main() -> None:
+    import json
+    import sys
+
+    if "--check" in sys.argv[1:]:
+        report = r.check_services()
+        print(json.dumps(report, indent=2))
+        sys.exit(0 if report["search_will_work"] else 1)
     mcp.run()
 
 

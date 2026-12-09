@@ -1,8 +1,10 @@
 """Offline tests: the map services are replaced by canned responses."""
 
+import io
 import os
 import ssl
 import unittest
+import urllib.error
 import urllib.parse
 from unittest import mock
 
@@ -119,6 +121,109 @@ class SslTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=resp) as uo:
             r._http_fetch("https://example.invalid/x")
         self.assertIsInstance(uo.call_args.kwargs["context"], ssl.SSLContext)
+
+
+
+def http_error(code, reason, body=b""):
+    return urllib.error.HTTPError("https://x.example/api", code, reason, {}, io.BytesIO(body))
+
+
+class ErrorHandlingTests(unittest.TestCase):
+    def setUp(self):
+        r._geocode_cache.clear()
+        p = mock.patch("time.sleep")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_http_error_message_names_host_status_and_body(self):
+        with mock.patch("urllib.request.urlopen", side_effect=http_error(406, "Not Acceptable", b"<p>Blocked</p>")):
+            with self.assertRaises(r.FetchError) as cm:
+                r._http_fetch("https://overpass-api.de/api/interpreter", b"x")
+        msg = str(cm.exception)
+        self.assertIn("overpass-api.de returned HTTP 406 Not Acceptable", msg)
+        self.assertIn("Blocked", msg)
+        self.assertFalse(cm.exception.retryable)
+
+    def test_cert_error_message_explains(self):
+        err = urllib.error.URLError(ssl.SSLCertVerificationError(1, "unable to get local issuer certificate"))
+        err.reason.verify_message = "unable to get local issuer certificate"
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(r.FetchError) as cm:
+                r._http_fetch("https://nominatim.openstreetmap.org/search?q=x")
+        self.assertIn("certificate", str(cm.exception))
+        self.assertIn("SSL_CERT_FILE", str(cm.exception))
+
+    def test_non_json_body(self):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"<html>Too busy</html>"
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(r.FetchError) as cm:
+                r._http_fetch("https://a.example/api")
+        self.assertIn("isn't JSON", str(cm.exception))
+
+    def test_overpass_falls_back_to_next_server(self):
+        calls = []
+
+        def fetch(url, data):
+            calls.append(url)
+            if "first" in url:
+                raise r.FetchError("first.example returned HTTP 406", retryable=False)
+            return OVERPASS
+
+        out = r.overpass_query("q", fetch, urls=("https://first.example/api", "https://second.example/api"))
+        self.assertEqual(out, OVERPASS)
+        self.assertEqual(calls, ["https://first.example/api", "https://second.example/api"])
+
+    def test_overpass_retries_once_on_rate_limit(self):
+        calls = []
+
+        def fetch(url, data):
+            calls.append(url)
+            if len(calls) == 1:
+                raise r.FetchError("a.example returned HTTP 429", retryable=True)
+            return OVERPASS
+
+        self.assertEqual(r.overpass_query("q", fetch, urls=("https://a.example/api",)), OVERPASS)
+        self.assertEqual(len(calls), 2)
+
+    def test_overpass_runtime_remark_counts_as_failure(self):
+        def fetch(url, data):
+            if "a." in url:
+                return {"elements": [], "remark": "runtime error: Query timed out"}
+            return OVERPASS
+
+        self.assertEqual(r.overpass_query("q", fetch, urls=("https://a.example/api", "https://b.example/api")), OVERPASS)
+
+    def test_all_servers_failing_lists_every_reason(self):
+        def fetch(url, data):
+            raise r.FetchError(f"{urllib.parse.urlsplit(url).netloc} returned HTTP 504", retryable=True)
+
+        with self.assertRaises(r.LookupError_) as cm:
+            r.overpass_query("q", fetch, urls=("https://a.example/api", "https://b.example/api"))
+        self.assertIn("a.example returned HTTP 504", str(cm.exception))
+        self.assertIn("b.example returned HTTP 504", str(cm.exception))
+
+    def test_search_surfaces_error_through_lookup_error(self):
+        def fetch(url, data):
+            raise r.FetchError("x returned HTTP 406", retryable=False)
+
+        with self.assertRaises(r.LookupError_):
+            r.search_nearby_restaurants(latitude=30.2, longitude=-97.7, fetch=fetch)
+
+    def test_check_services_reports_each_service(self):
+        def fetch(url, data):
+            if "nominatim" in url:
+                return NOMINATIM
+            if "overpass-api.de" in url:
+                raise r.FetchError("overpass-api.de returned HTTP 406")
+            return OVERPASS
+
+        rep = r.check_services(fetch)
+        self.assertTrue(rep["search_will_work"])
+        self.assertFalse(rep["all_ok"])
+        bad = [k for k, v in rep["services"].items() if not v["ok"]]
+        self.assertEqual(bad, ["overpass overpass-api.de"])
+        self.assertIn("ca_bundle", rep)
 
 
 if __name__ == "__main__":
