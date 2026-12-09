@@ -281,10 +281,115 @@ class ErrorHandlingTests(unittest.TestCase):
 
         rep = r.check_services(fetch)
         self.assertTrue(rep["search_will_work"])
+        self.assertTrue(rep["full_results"])
         self.assertFalse(rep["all_ok"])
         bad = [k for k, v in rep["services"].items() if not v["ok"]]
         self.assertEqual(bad, ["overpass overpass-api.de"])
+        self.assertIn("overpass ovp.dresel.systems", rep["services"])
+        self.assertIn("nominatim fallback search", rep["services"])
         self.assertIn("ca_bundle", rep)
+
+
+
+NOMINATIM_RESTAURANTS = [
+    {"osm_type": "node", "osm_id": 11, "lat": "30.2680", "lon": "-97.7431", "category": "amenity", "type": "fast_food",
+     "name": "Whataburger", "extratags": {"brand": "Whataburger", "cuisine": "burger"},
+     "address": {"house_number": "5", "road": "Main St", "city": "Austin", "state": "Texas", "postcode": "78701"}},
+    {"osm_type": "way", "osm_id": 12, "lat": "30.2700", "lon": "-97.7431", "category": "amenity", "type": "restaurant",
+     "name": "Corner Bistro", "extratags": {}, "address": {"road": "2nd St", "town": "Austin"}},
+    {"osm_type": "node", "osm_id": 13, "lat": "30.2690", "lon": "-97.7431", "category": "shop", "type": "bakery",
+     "name": "Not A Restaurant"},
+]
+
+
+class FallbackTests(unittest.TestCase):
+    def setUp(self):
+        r._geocode_cache.clear()
+        r._last_good_overpass = None
+        p = mock.patch("time.sleep")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_falls_back_to_nominatim_when_overpass_is_down(self):
+        calls = []
+
+        def fetch(url, data):
+            calls.append(url)
+            if "nominatim" in url:
+                return NOMINATIM_RESTAURANTS
+            raise r.FetchError("down", retryable=False)
+
+        out = r.search_nearby_restaurants(latitude=30.2672, longitude=-97.7431, fetch=fetch)
+        self.assertEqual(out["origin"]["source"], "openstreetmap (nominatim fallback)")
+        self.assertIn("fewer places", out["origin"]["note"])
+        self.assertEqual([p["name"] for p in out["restaurants"]], ["Whataburger", "Corner Bistro"])
+        w = out["restaurants"][0]
+        self.assertEqual((w["brand"], w["cuisine"], w["type"]), ("Whataburger", "burger", "fast_food"))
+        self.assertEqual(w["address"], "5 Main St, Austin Texas 78701")
+        nom = [u for u in calls if "nominatim" in u]
+        self.assertEqual(len(nom), 2)  # one query per place type
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(nom[0]).query)
+        self.assertEqual(q["bounded"], ["1"])
+        self.assertEqual(len(q["viewbox"][0].split(",")), 4)
+
+    def test_brand_fallback_queries_brand_name(self):
+        seen = []
+
+        def fetch(url, data):
+            if "nominatim" in url:
+                seen.append(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["q"][0])
+                return NOMINATIM_RESTAURANTS
+            raise r.FetchError("down", retryable=False)
+
+        out = r.search_nearby_restaurants(latitude=30.2672, longitude=-97.7431, brand="whataburger", fetch=fetch)
+        self.assertEqual(seen, ["whataburger"])
+        self.assertEqual(out["total_found"], 1)
+
+    def test_both_failing_reports_both(self):
+        def fetch(url, data):
+            raise r.FetchError(f"{urllib.parse.urlsplit(url).netloc} broke", retryable=False)
+
+        with self.assertRaises(r.LookupError_) as cm:
+            r.search_nearby_restaurants(latitude=30.2672, longitude=-97.7431, fetch=fetch)
+        self.assertIn("All OpenStreetMap search servers failed", str(cm.exception))
+        self.assertIn("Nominatim fallback also failed", str(cm.exception))
+
+    def test_overpass_success_is_labelled(self):
+        out = r.search_nearby_restaurants(latitude=30.2672, longitude=-97.7431, fetch=lambda u, d: OVERPASS)
+        self.assertEqual(out["origin"]["source"], "openstreetmap (overpass)")
+
+    def test_regional_mirror_is_second(self):
+        urls = r.overpass_urls_for(30.27, -97.74)
+        self.assertIn("ovp.dresel.systems/api-na/", urls[1])
+        self.assertIn("/api/interpreter", r.overpass_urls_for(52.5, 13.4)[1])  # Berlin -> Europe
+        self.assertIn("/api-oc/", r.overpass_urls_for(-33.9, 151.2)[1])  # Sydney
+        self.assertIn("/api-as/", r.overpass_urls_for(19.07, 72.87)[1])  # Mumbai
+        self.assertIn("/api-sa/", r.overpass_urls_for(-23.5, -46.6)[1])  # Sao Paulo
+
+    def test_budget_skips_remaining_servers(self):
+        calls = []
+
+        def fetch(url, data):
+            calls.append(url)
+            raise r.FetchError("slow", retryable=False)
+
+        with self.assertRaises(r.LookupError_) as cm:
+            r.overpass_query("q", fetch, urls=("https://a.example/x", "https://b.example/x"), budget=1)
+        self.assertEqual(calls, [])
+        self.assertIn("skipped (out of time)", str(cm.exception))
+
+    def test_slow_server_gets_longer_timeout(self):
+        seen = {}
+
+        def fake_http(url, data=None, timeout=None):
+            seen[urllib.parse.urlsplit(url).netloc] = timeout
+            raise r.FetchError("x", retryable=False)
+
+        with mock.patch.object(r, "_http_fetch", fake_http):
+            with self.assertRaises(r.LookupError_):
+                r.overpass_query("q", r._http_fetch, urls=("https://overpass-api.de/api/interpreter", "https://a.example/x"), budget=100)
+        self.assertEqual(seen["overpass-api.de"], 25.0)
+        self.assertEqual(seen["a.example"], r.REQUEST_TIMEOUT)
 
 
 if __name__ == "__main__":

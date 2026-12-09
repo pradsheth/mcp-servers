@@ -72,7 +72,7 @@ def search_nearby_restaurants(
             location=location, latitude=latitude, longitude=longitude, radius_meters=radius_m, brand=brand,
             cuisine=cuisine, include_fast_food=include_fast_food, include_cafes=include_cafes, limit=limit,
         )
-        return {"source": "openstreetmap", **out}
+        return {"source": (out.get("origin") or {}).pop("source", "openstreetmap"), **out}
     except r.LookupError_ as e:
         return {"error": str(e)}
 
@@ -119,8 +119,11 @@ def main() -> None:
         print("nearby-restaurants-mcp: checking the map services from this computer...", flush=True)
         report = r.check_services(progress=lambda line: print(line, flush=True))
         print()
-        if report["search_will_work"]:
+        if report.get("full_results"):
             print("RESULT: searches should work.", flush=True)
+        elif report["search_will_work"]:
+            print("RESULT: searches will work, but with fewer results: the main search servers are down,"
+                  " so the Nominatim fallback will be used.", flush=True)
         else:
             print("RESULT: searches will fail. Share the lines above when asking for help.", flush=True)
         if "--json" in args:
