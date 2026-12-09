@@ -1,7 +1,12 @@
 """Offline tests: the map services are replaced by canned responses."""
 
+import os
+import ssl
 import unittest
 import urllib.parse
+from unittest import mock
+
+import certifi
 
 from nearby_restaurants_mcp import restaurants as r
 
@@ -86,6 +91,34 @@ class Tests(unittest.TestCase):
             r.search_nearby_restaurants(fetch=FakeFetch())
         with self.assertRaises(r.LookupError_):
             r.search_nearby_restaurants(latitude=200, longitude=0, fetch=FakeFetch())
+
+
+
+class SslTests(unittest.TestCase):
+    def test_uses_certifi_bundle_by_default(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch("ssl.create_default_context") as cdc:
+            r.make_ssl_context()
+        cdc.assert_called_once_with(cafile=certifi.where())
+        self.assertTrue(os.path.exists(certifi.where()))
+
+    def test_respects_ssl_cert_file(self):
+        with mock.patch.dict(os.environ, {"SSL_CERT_FILE": "/tmp/corp.pem"}, clear=True), mock.patch("ssl.create_default_context") as cdc:
+            r.make_ssl_context()
+        cdc.assert_called_once_with()
+
+    def test_real_context_verifies_certificates(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            ctx = r.make_ssl_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertGreater(ctx.cert_store_stats()["x509_ca"], 50)
+
+    def test_fetch_passes_context_to_urlopen(self):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"[]"
+        with mock.patch("urllib.request.urlopen", return_value=resp) as uo:
+            r._http_fetch("https://example.invalid/x")
+        self.assertIsInstance(uo.call_args.kwargs["context"], ssl.SSLContext)
 
 
 if __name__ == "__main__":

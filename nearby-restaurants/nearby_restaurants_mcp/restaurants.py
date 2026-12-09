@@ -14,12 +14,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable
+
+import certifi
 
 USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.1 (+https://github.com/pradsheth/mcp-servers)")
 NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
@@ -40,10 +43,33 @@ class LookupError_(Exception):
     """A user-facing error (bad input, place not found, service unavailable)."""
 
 
+def make_ssl_context() -> ssl.SSLContext:
+    """TLS context that works on every Python install.
+
+    Some Pythons (notably the python.org macOS installer) ship without system CA
+    certificates, which breaks HTTPS with CERTIFICATE_VERIFY_FAILED. Use certifi's
+    CA bundle by default; honor SSL_CERT_FILE / SSL_CERT_DIR if the user set them
+    (e.g. for a corporate proxy).
+    """
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+_ssl_context: ssl.SSLContext | None = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    global _ssl_context
+    if _ssl_context is None:
+        _ssl_context = make_ssl_context()
+    return _ssl_context
+
+
 def _http_fetch(url: str, data: bytes | None = None, timeout: float = 30.0) -> Any:
     req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 429:
