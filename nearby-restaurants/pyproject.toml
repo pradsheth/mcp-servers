@@ -10,7 +10,12 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-dependencies = ["mcp>=2,<3"]
+dependencies = [
+    "mcp>=2,<3",
+    # cryptography (pulled in by mcp -> pyjwt[crypto]) ships no Intel Mac wheels after 48.x,
+    # so without this pin Intel Macs try to build it from source with Rust.
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
 keywords = ["mcp", "model-context-protocol", "restaurants", "openstreetmap", "claude"]
 
 [project.urls]

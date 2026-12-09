@@ -22,3 +22,21 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install .
       - run: python -m unittest discover -v
+
+  wheels-only:
+    # Make sure users can install without compilers or Rust on every common platform.
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        server: [nearby-restaurants]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Resolve with prebuilt wheels only
+        run: |
+          for platform in x86_64-apple-darwin aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for py in 3.10 3.12 3.13; do
+              echo "== $platform / Python $py"
+              uv pip compile ${{ matrix.server }}/pyproject.toml --python-platform $platform --python-version $py --only-binary :all: -q > /dev/null
+            done
+          done
