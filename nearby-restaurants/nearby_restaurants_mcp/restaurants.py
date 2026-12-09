@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 import certifi
 
-USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.2 (+https://github.com/pradsheth/mcp-servers)")
+USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.3 (+https://github.com/pradsheth/mcp-servers)")
 NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
 # Public Overpass servers, tried in order until one answers. After a success, later
 # searches start with the server that last worked. VK Maps is first because it has

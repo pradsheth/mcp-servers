@@ -4,7 +4,7 @@ A collection of [Model Context Protocol](https://modelcontextprotocol.io) server
 
 | Server | What it does | API key |
 | --- | --- | --- |
-| [nearby-restaurants](nearby-restaurants/) | Finds restaurants and franchise/chain locations near an address, city, or ZIP code, using OpenStreetMap | None |
+| [nearby-restaurants](nearby-restaurants/) | Finds restaurants and franchise/chain locations near an address, city, or ZIP code, using OpenStreetMap, or Google Places if you add a key | None (Google optional) |
 
 ## Install any server
 

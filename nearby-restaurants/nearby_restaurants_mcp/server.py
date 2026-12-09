@@ -9,6 +9,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from . import google_places as g
 from . import restaurants as r
 
 mcp = MCPServer(
@@ -16,8 +17,9 @@ mcp = MCPServer(
     instructions=(
         "Finds restaurants, fast food places and cafes near a location using OpenStreetMap. "
         "Use list_restaurant_brands_nearby to see which franchises/chains operate in an area, "
-        "and search_nearby_restaurants to get individual locations. Results are community-mapped "
-        "and may be incomplete or out of date."
+        "and search_nearby_restaurants to get individual locations. OpenStreetMap results are "
+        "community-mapped and may be incomplete. If GOOGLE_PLACES_API_KEY is set, searches use Google "
+        "Places by default (results must not be stored)."
     ),
 )
 
@@ -40,6 +42,7 @@ def search_nearby_restaurants(
     include_fast_food: bool = True,
     include_cafes: bool = False,
     limit: int = 25,
+    provider: str = "auto",
 ) -> dict[str, Any]:
     """Find restaurants near a location, nearest first.
 
@@ -47,19 +50,31 @@ def search_nearby_restaurants(
         location: Address, city and state, or ZIP code (e.g. "Austin, TX" or "78701"). Ignored if latitude and longitude are given.
         latitude: Latitude of the center point.
         longitude: Longitude of the center point.
-        radius_miles: Search radius in miles (max about 6).
+        radius_miles: Search radius in miles (max about 6 for OpenStreetMap, 31 for Google).
         brand: Only places whose brand or name contains this text, e.g. "McDonald's" or "Chipotle".
         cuisine: Only places whose cuisine contains this text, e.g. "pizza", "mexican", "burger".
         include_fast_food: Include fast food places (most franchises are tagged as fast food).
         include_cafes: Include cafes and coffee shops.
-        limit: Maximum number of results (1-100).
+        limit: Maximum number of results (1-100 for OpenStreetMap, 1-20 for Google).
+        provider: "auto" (Google Places if an API key is configured, otherwise OpenStreetMap), "osm", or "google".
     """
-    return _run(
-        r.search_nearby_restaurants,
-        location=location, latitude=latitude, longitude=longitude,
-        radius_meters=round(radius_miles * r.METERS_PER_MILE), brand=brand, cuisine=cuisine,
-        include_fast_food=include_fast_food, include_cafes=include_cafes, limit=limit,
-    )
+    provider = (provider or "auto").lower()
+    if provider not in ("auto", "osm", "google"):
+        return {"error": "provider must be 'auto', 'osm', or 'google'."}
+    use_google = provider == "google" or (provider == "auto" and g.api_key())
+    radius_m = round(radius_miles * r.METERS_PER_MILE)
+    try:
+        if use_google:
+            origin = r.resolve_origin(location, latitude, longitude, r._http_fetch)
+            return g.search(origin, radius_m, brand=brand, cuisine=cuisine, include_fast_food=include_fast_food,
+                            include_cafes=include_cafes, limit=limit)
+        out = r.search_nearby_restaurants(
+            location=location, latitude=latitude, longitude=longitude, radius_meters=radius_m, brand=brand,
+            cuisine=cuisine, include_fast_food=include_fast_food, include_cafes=include_cafes, limit=limit,
+        )
+        return {"source": "openstreetmap", **out}
+    except r.LookupError_ as e:
+        return {"error": str(e)}
 
 
 @mcp.tool()

@@ -8,7 +8,7 @@ It uses free [OpenStreetMap](https://www.openstreetmap.org) data (Nominatim for 
 
 | Tool | What it does |
 | --- | --- |
-| `search_nearby_restaurants` | Restaurants near a `location` (or `latitude` + `longitude`), nearest first. Optional filters: `radius_miles` (default 1, max about 6), `brand` (e.g. "Chipotle"), `cuisine` (e.g. "pizza"), `include_fast_food`, `include_cafes`, `limit`. Each result has name, brand, type, cuisine, address, distance, coordinates, website, phone, hours, and an OpenStreetMap link. |
+| `search_nearby_restaurants` | Restaurants near a `location` (or `latitude` + `longitude`), nearest first. Optional filters: `radius_miles` (default 1), `brand` (e.g. "Chipotle"), `cuisine` (e.g. "pizza"), `include_fast_food`, `include_cafes`, `limit`, and `provider` (`auto`, `osm`, or `google`). Each result has name, brand, type, cuisine, address, distance, coordinates, website, phone, hours, and an OpenStreetMap link. |
 | `list_restaurant_brands_nearby` | The franchises and chains in an area (default 3 miles), with the number of locations and the nearest one. Handy for building a franchise list for the job board. |
 | `check_map_services` | Troubleshooting: tests the connection to each map server and reports the exact error, Python version, and certificate bundle. |
 
@@ -99,9 +99,51 @@ The tests use canned responses, so they don't hit the network.
 - OpenStreetMap is community-mapped. Coverage is good in most US cities but can miss new or small places, and some chain locations lack a `brand` tag (they're counted as independent).
 - Results include the required attribution: Data (c) OpenStreetMap contributors, ODbL.
 
-## Optional upgrade: Google Places
+## Optional: Google Places
 
-If you need more complete or fresher data (ratings, current hours), you could swap the Overpass call in `restaurants.py` for the Google Places API "Nearby Search". That needs a Google Cloud account, an API key, and billing, and its terms limit how long results can be stored, so it isn't the default.
+OpenStreetMap is the default and needs no setup. If you want Google's data instead (often more complete and current, with open/closed status), give the server a Google Places API key. With a key set, `search_nearby_restaurants` uses Google automatically. Pass `provider: "osm"` to use OpenStreetMap for a single search. `list_restaurant_brands_nearby` always uses OpenStreetMap, because Google doesn't say which places belong to a chain.
+
+### Get a key
+
+1. Sign in to the [Google Cloud console](https://console.cloud.google.com/) and create a project.
+2. Turn on billing for the project. Google requires a billing account even for free usage. New accounts get a trial credit.
+3. Enable **Places API (New)** under **APIs & Services > Library**.
+4. Create a key under **APIs & Services > Credentials > Create credentials > API key**. Then click the key and, under **API restrictions**, limit it to Places API (New).
+5. Optionally, set a daily quota under **APIs & Services > Places API (New) > Quotas** so a runaway loop can't run up a bill.
+
+### Cost
+
+Each search is one billable call. By default the server asks only for fields in Google's **Pro** tier (name, address, location, type, Maps link, open/closed status), which includes about 5,000 free calls a month. Setting `GOOGLE_PLACES_CONTACT_DETAILS=1` also returns website, phone and opening hours. That moves each call to the **Enterprise** tier, which has about 1,000 free calls a month. Check [current pricing](https://mapsplatform.google.com/pricing/) before relying on these numbers.
+
+### Add the key to Claude Desktop
+
+```json
+{
+  "mcpServers": {
+    "nearby-restaurants": {
+      "command": "/Users/you/.local/bin/uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/pradsheth/mcp-servers#subdirectory=nearby-restaurants",
+        "nearby-restaurants-mcp"
+      ],
+      "env": {
+        "GOOGLE_PLACES_API_KEY": "paste-your-key-here"
+      }
+    }
+  }
+}
+```
+
+For Claude Code: `claude mcp add nearby-restaurants -e GOOGLE_PLACES_API_KEY=your-key -- uvx --from "git+https://github.com/pradsheth/mcp-servers#subdirectory=nearby-restaurants" nearby-restaurants-mcp`
+
+Keep the key out of git and shared files. Anyone with it can spend against your billing account.
+
+### Terms to know
+
+- The [Google Maps Platform terms](https://cloud.google.com/maps-platform/terms/maps-service-terms) allow caching only place IDs, and coordinates for up to 30 days. This server stores nothing from Google, and every search is a fresh call. If you copy results into the job board or another app, save at most the `google_place_id` and look up details again when you need them.
+- Show Google attribution wherever you display the results. Each result includes a `google_maps_url` link back to Google Maps.
+- Google returns at most 20 places per search, and it has no brand/chain field, so `brand` and `cuisine` filters match on the place name and type.
 
 ## License
 
