@@ -23,7 +23,7 @@ Then run a server by its folder and command name:
 uvx --from "git+https://github.com/pradsheth/mcp-servers#subdirectory=<folder>" <command>
 ```
 
-Each server's README has the exact command plus Claude Desktop and Claude Code setup. To pin a version, add a tag or commit, for example `git+https://github.com/pradsheth/mcp-servers@v0.1.0#subdirectory=nearby-restaurants`.
+Each server's README has the exact command plus Claude Desktop and Claude Code setup. To pin a version, add a commit SHA or tag after `@`, for example `git+https://github.com/pradsheth/mcp-servers@79fd442#subdirectory=nearby-restaurants`.
 
 ## Adding a new server
 
