@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nearby-restaurants-mcp"
+version = "0.1.0"
+description = "MCP server that finds nearby restaurants and franchise locations using free OpenStreetMap data (no API key)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["mcp>=2,<3"]
+keywords = ["mcp", "model-context-protocol", "restaurants", "openstreetmap", "claude"]
+
+[project.urls]
+Homepage = "https://github.com/pradsheth/mcp-servers/tree/main/nearby-restaurants"
+
+[project.scripts]
+nearby-restaurants-mcp = "nearby_restaurants_mcp.server:main"
+
+[tool.setuptools]
+packages = ["nearby_restaurants_mcp"]

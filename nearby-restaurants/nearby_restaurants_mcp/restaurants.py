@@ -1,0 +1,213 @@
+"""Nearby restaurant lookup backed by OpenStreetMap (Nominatim + Overpass).
+
+This module has no MCP dependency so it can be tested and reused on its own.
+Both services are free and need no API key, but they have usage policies:
+  * Nominatim: at most 1 request per second, identify your app with a User-Agent.
+    https://operations.osmfoundation.org/policies/nominatim/
+  * Overpass: keep queries small and infrequent.
+    https://dev.overpass-api.de/overpass-doc/en/preface/commons.html
+Data is (c) OpenStreetMap contributors, ODbL. Attribution is included in results.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+USER_AGENT = os.environ.get("NEARBY_RESTAURANTS_USER_AGENT", "nearby-restaurants-mcp/0.1 (+https://github.com/pradsheth/mcp-servers)")
+NOMINATIM_URL = os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
+OVERPASS_URL = os.environ.get("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+ATTRIBUTION = "Data (c) OpenStreetMap contributors, ODbL. https://www.openstreetmap.org/copyright"
+
+DEFAULT_RADIUS_M = 1600  # about 1 mile
+MAX_RADIUS_M = 10000
+MAX_LIMIT = 100
+PLACE_TYPES = ("restaurant", "fast_food", "cafe")
+METERS_PER_MILE = 1609.344
+
+# A fetcher takes (url, data_or_None) and returns parsed JSON. Swappable for tests.
+Fetcher = Callable[[str, bytes | None], Any]
+
+
+class LookupError_(Exception):
+    """A user-facing error (bad input, place not found, service unavailable)."""
+
+
+def _http_fetch(url: str, data: bytes | None = None, timeout: float = 30.0) -> Any:
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise LookupError_("The map service is rate limiting requests. Wait a minute and try again.") from e
+        raise LookupError_(f"The map service returned HTTP {e.code}. Try again shortly.") from e
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise LookupError_(f"Could not reach the map service: {e}") from e
+
+
+_geocode_lock = threading.Lock()
+_last_geocode = 0.0
+_geocode_cache: dict[str, dict[str, Any]] = {}
+
+
+def geocode(location: str, fetch: Fetcher = _http_fetch) -> dict[str, Any]:
+    """Turn an address, city, or ZIP code into coordinates using Nominatim."""
+    key = " ".join(location.lower().split())
+    if not key:
+        raise LookupError_("Location is empty.")
+    if key in _geocode_cache:
+        return _geocode_cache[key]
+    global _last_geocode
+    with _geocode_lock:  # Nominatim policy: max 1 request per second
+        wait = 1.0 - (time.monotonic() - _last_geocode)
+        if wait > 0:
+            time.sleep(wait)
+        params = urllib.parse.urlencode({"q": location, "format": "jsonv2", "limit": 1})
+        try:
+            results = fetch(f"{NOMINATIM_URL}?{params}", None)
+        finally:
+            _last_geocode = time.monotonic()
+    if not results:
+        raise LookupError_(f"Could not find a place called '{location}'. Try a fuller address or a city and state.")
+    top = results[0]
+    place = {"latitude": float(top["lat"]), "longitude": float(top["lon"]), "display_name": top.get("display_name", location)}
+    _geocode_cache[key] = place
+    return place
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371008.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def build_overpass_query(lat: float, lon: float, radius_m: int, place_types: tuple[str, ...]) -> str:
+    types = "|".join(place_types)
+    return (
+        "[out:json][timeout:25];"
+        f'nwr(around:{radius_m},{lat:.6f},{lon:.6f})["amenity"~"^({types})$"]["name"];'
+        "out center tags;"
+    )
+
+
+def _address(tags: dict[str, str]) -> str | None:
+    street = " ".join(p for p in (tags.get("addr:housenumber"), tags.get("addr:street")) if p)
+    city_line = " ".join(p for p in (tags.get("addr:city"), tags.get("addr:state"), tags.get("addr:postcode")) if p)
+    parts = [p for p in (street, tags.get("addr:unit") and f"Unit {tags['addr:unit']}", city_line) if p]
+    return ", ".join(parts) or tags.get("addr:full")
+
+
+def _matches(value: str | None, needle: str | None) -> bool:
+    return needle is None or (value is not None and needle.lower() in value.lower())
+
+
+def _to_place(el: dict[str, Any], origin: tuple[float, float]) -> dict[str, Any] | None:
+    tags = el.get("tags") or {}
+    lat = el.get("lat", (el.get("center") or {}).get("lat"))
+    lon = el.get("lon", (el.get("center") or {}).get("lon"))
+    if lat is None or lon is None or not tags.get("name"):
+        return None
+    dist = haversine_m(origin[0], origin[1], lat, lon)
+    return {
+        "name": tags["name"],
+        "brand": tags.get("brand"),
+        "type": tags.get("amenity"),
+        "cuisine": tags.get("cuisine", "").replace(";", ", ") or None,
+        "address": _address(tags),
+        "distance_meters": round(dist),
+        "distance_miles": round(dist / METERS_PER_MILE, 2),
+        "latitude": lat,
+        "longitude": lon,
+        "website": tags.get("website") or tags.get("contact:website"),
+        "phone": tags.get("phone") or tags.get("contact:phone"),
+        "opening_hours": tags.get("opening_hours"),
+        "osm_url": f"https://www.openstreetmap.org/{el.get('type', 'node')}/{el.get('id')}",
+    }
+
+
+def resolve_origin(location: str | None, latitude: float | None, longitude: float | None, fetch: Fetcher) -> dict[str, Any]:
+    if latitude is not None and longitude is not None:
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            raise LookupError_("Latitude must be between -90 and 90 and longitude between -180 and 180.")
+        return {"latitude": latitude, "longitude": longitude, "display_name": f"{latitude:.5f}, {longitude:.5f}"}
+    if location:
+        return geocode(location, fetch)
+    raise LookupError_("Give either a location (address, city, or ZIP) or both latitude and longitude.")
+
+
+def find_places(
+    location: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    radius_meters: int = DEFAULT_RADIUS_M,
+    brand: str | None = None,
+    cuisine: str | None = None,
+    include_fast_food: bool = True,
+    include_cafes: bool = False,
+    fetch: Fetcher = _http_fetch,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return (origin, places sorted by distance)."""
+    radius = max(50, min(int(radius_meters), MAX_RADIUS_M))
+    origin = resolve_origin(location, latitude, longitude, fetch)
+    types = ("restaurant",) + (("fast_food",) if include_fast_food else ()) + (("cafe",) if include_cafes else ())
+    query = build_overpass_query(origin["latitude"], origin["longitude"], radius, types)
+    data = fetch(OVERPASS_URL, urllib.parse.urlencode({"data": query}).encode())
+    o = (origin["latitude"], origin["longitude"])
+    places, seen = [], set()
+    for el in data.get("elements", []):
+        p = _to_place(el, o)
+        if not p or p["osm_url"] in seen:
+            continue
+        if brand and not (_matches(p["brand"], brand) or _matches(p["name"], brand)):
+            continue
+        if not _matches(p["cuisine"], cuisine):
+            continue
+        seen.add(p["osm_url"])
+        places.append(p)
+    places.sort(key=lambda p: p["distance_meters"])
+    origin["radius_meters"] = radius
+    return origin, places
+
+
+def search_nearby_restaurants(limit: int = 25, **kwargs: Any) -> dict[str, Any]:
+    origin, places = find_places(**kwargs)
+    limit = max(1, min(int(limit), MAX_LIMIT))
+    return {
+        "origin": origin,
+        "total_found": len(places),
+        "returned": min(limit, len(places)),
+        "restaurants": places[:limit],
+        "attribution": ATTRIBUTION,
+    }
+
+
+def list_nearby_brands(**kwargs: Any) -> dict[str, Any]:
+    """Group nearby places by brand (franchise/chain), most locations first."""
+    origin, places = find_places(**kwargs)
+    groups: dict[str, dict[str, Any]] = {}
+    for p in places:
+        if not p["brand"]:
+            continue
+        g = groups.setdefault(p["brand"].casefold(), {"brand": p["brand"], "locations": 0, "nearest_miles": p["distance_miles"], "types": set()})
+        g["locations"] += 1
+        g["types"].add(p["type"])
+    brands = sorted(groups.values(), key=lambda g: (-g["locations"], g["nearest_miles"]))
+    for g in brands:
+        g["types"] = sorted(g["types"])
+    return {
+        "origin": origin,
+        "brands": brands,
+        "independent_places": sum(1 for p in places if not p["brand"]),
+        "note": "Brands come from the OpenStreetMap 'brand' tag. Some chain locations may be untagged and counted as independent.",
+        "attribution": ATTRIBUTION,
+    }
