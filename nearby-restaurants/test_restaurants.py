@@ -210,6 +210,29 @@ class ErrorHandlingTests(unittest.TestCase):
         with self.assertRaises(r.LookupError_):
             r.search_nearby_restaurants(latitude=30.2, longitude=-97.7, fetch=fetch)
 
+    def test_timeout_is_reported_and_not_retried(self):
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(r.FetchError) as cm:
+                r._http_fetch("https://slow.example/api", timeout=3)
+        self.assertIn("slow.example: no answer within 3 seconds", str(cm.exception))
+        self.assertFalse(cm.exception.retryable)
+
+    def test_check_cli_prints_progress_and_result(self):
+        from nearby_restaurants_mcp import server
+
+        def fake_check(progress=None):
+            progress("Checking overpass a.example...")
+            return {"search_will_work": False, "services": {}}
+
+        out = io.StringIO()
+        with mock.patch.object(server.r, "check_services", side_effect=fake_check), \
+                mock.patch("sys.argv", ["nearby-restaurants-mcp", "--check"]), \
+                mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as cm:
+            server.main()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("Checking overpass a.example...", out.getvalue())
+        self.assertIn("RESULT: searches will fail", out.getvalue())
+
     def test_check_services_reports_each_service(self):
         def fetch(url, data):
             if "nominatim" in url:

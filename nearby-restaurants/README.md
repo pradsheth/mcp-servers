@@ -81,7 +81,7 @@ If a search fails, run the built-in check in Terminal:
 uvx --refresh --from "git+https://github.com/pradsheth/mcp-servers#subdirectory=nearby-restaurants" nearby-restaurants-mcp --check
 ```
 
-It tries each map server and prints what happened, such as an HTTP status, a certificate problem, or a timeout. In Claude you can also ask it to "run check_map_services". After updating, quit and reopen Claude Desktop so it starts the new version.
+It prints a line as it tries each map server (up to 15 seconds each) and says what happened, such as an HTTP status, a certificate problem, or a timeout. In Claude you can also ask it to "run check_map_services". After updating, quit and reopen Claude Desktop so it starts the new version.
 
 ## Tests
 

@@ -99,10 +99,27 @@ def main() -> None:
     import json
     import sys
 
-    if "--check" in sys.argv[1:]:
-        report = r.check_services()
-        print(json.dumps(report, indent=2))
+    args = sys.argv[1:]
+    if "--check" in args:
+        print("nearby-restaurants-mcp: checking the map services from this computer...", flush=True)
+        report = r.check_services(progress=lambda line: print(line, flush=True))
+        print()
+        if report["search_will_work"]:
+            print("RESULT: searches should work.", flush=True)
+        else:
+            print("RESULT: searches will fail. Share the lines above when asking for help.", flush=True)
+        if "--json" in args:
+            print(json.dumps(report, indent=2), flush=True)
         sys.exit(0 if report["search_will_work"] else 1)
+    if args and args[0] in ("-h", "--help"):
+        print("Usage: nearby-restaurants-mcp            run the MCP server (stdio; started by Claude)\n"
+              "       nearby-restaurants-mcp --check    test the connection to each map service\n"
+              "       nearby-restaurants-mcp --check --json   same, plus full details as JSON")
+        return
+    if sys.stdin.isatty():
+        print("nearby-restaurants-mcp is running and waiting for an MCP client such as Claude Desktop.\n"
+              "It prints nothing else here. Press Ctrl+C to stop. Run with --check to test the map services.",
+              file=sys.stderr, flush=True)
     mcp.run()
 
 

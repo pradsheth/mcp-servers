@@ -37,6 +37,9 @@ DEFAULT_OVERPASS_URLS = (
 OVERPASS_URLS = tuple(u.strip() for u in os.environ.get("OVERPASS_URL", "").split(",") if u.strip()) or DEFAULT_OVERPASS_URLS
 REFERER = "https://github.com/pradsheth/mcp-servers"
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+# Seconds to wait for one server before giving up on it. Keeps a full search
+# (geocode + up to 3 Overpass servers) well under typical MCP client timeouts.
+REQUEST_TIMEOUT = float(os.environ.get("NEARBY_RESTAURANTS_TIMEOUT", "15"))
 ATTRIBUTION = "Data (c) OpenStreetMap contributors, ODbL. https://www.openstreetmap.org/copyright"
 
 DEFAULT_RADIUS_M = 1600  # about 1 mile
@@ -84,7 +87,8 @@ def _get_ssl_context() -> ssl.SSLContext:
     return _ssl_context
 
 
-def _http_fetch(url: str, data: bytes | None = None, timeout: float = 30.0) -> Any:
+def _http_fetch(url: str, data: bytes | None = None, timeout: float | None = None) -> Any:
+    timeout = timeout or REQUEST_TIMEOUT
     host = urllib.parse.urlsplit(url).netloc
     headers = {"User-Agent": USER_AGENT, "Referer": REFERER, "Accept": "*/*"}
     req = urllib.request.Request(url, data=data, headers=headers)
@@ -108,9 +112,14 @@ def _http_fetch(url: str, data: bytes | None = None, timeout: float = 30.0) -> A
                 "If you're behind a company proxy, set SSL_CERT_FILE to its certificate.",
                 retryable=False,
             ) from e
+        if isinstance(reason, TimeoutError):
+            raise FetchError(f"{host}: no answer within {timeout:g} seconds", retryable=False) from e
         raise FetchError(f"{host}: could not connect ({reason})") from e
-    except (TimeoutError, OSError) as e:
-        raise FetchError(f"{host}: {type(e).__name__} ({e or 'timed out'})") from e
+    except TimeoutError as e:
+        # Don't retry the same slow server; move on to the next one.
+        raise FetchError(f"{host}: no answer within {timeout:g} seconds", retryable=False) from e
+    except OSError as e:
+        raise FetchError(f"{host}: {type(e).__name__} ({e})") from e
     try:
         return json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -307,8 +316,12 @@ def list_nearby_brands(**kwargs: Any) -> dict[str, Any]:
     }
 
 
-def check_services(fetch: Fetcher = _http_fetch) -> dict[str, Any]:
-    """Try each map service once and report what happened. For troubleshooting."""
+def check_services(fetch: Fetcher = _http_fetch, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Try each map service once and report what happened. For troubleshooting.
+
+    progress, if given, is called with a line of text as each step starts and ends.
+    """
+    say = progress or (lambda _msg: None)
     import platform
     import sys
 
@@ -320,13 +333,19 @@ def check_services(fetch: Fetcher = _http_fetch) -> dict[str, Any]:
         "services": {},
     }
 
+    say(f"Python: {report['python']}")
+    say(f"Certificates: {report['ca_bundle']}")
+
     def probe(name: str, fn: Callable[[], Any]) -> None:
+        say(f"Checking {name} (up to {REQUEST_TIMEOUT:g}s)...")
         t = time.monotonic()
         try:
             out = fn()
             report["services"][name] = {"ok": True, "seconds": round(time.monotonic() - t, 2), "result": out}
+            say(f"  OK in {report['services'][name]['seconds']}s: {out}")
         except Exception as e:  # report everything, this is a diagnostic
             report["services"][name] = {"ok": False, "seconds": round(time.monotonic() - t, 2), "error": f"{type(e).__name__}: {e}"}
+            say(f"  FAILED: {e}")
 
     probe("nominatim " + urllib.parse.urlsplit(NOMINATIM_URL).netloc,
           lambda: fetch(f"{NOMINATIM_URL}?{urllib.parse.urlencode({'q': 'Austin, TX', 'format': 'jsonv2', 'limit': 1})}", None)[0]["display_name"])
