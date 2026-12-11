@@ -10,6 +10,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from . import google_places as g
+from . import job_postings as jp
 from . import restaurants as r
 
 mcp = MCPServer(
@@ -17,7 +18,8 @@ mcp = MCPServer(
     instructions=(
         "Finds restaurants, fast food places and cafes near a location using OpenStreetMap. "
         "Use list_restaurant_brands_nearby to see which franchises/chains operate in an area, "
-        "and search_nearby_restaurants to get individual locations. OpenStreetMap results are "
+        "and search_nearby_restaurants to get individual locations. Use find_job_postings with a place's "
+        "website to see the openings it posted recently. OpenStreetMap results are "
         "community-mapped and may be incomplete. If GOOGLE_PLACES_API_KEY is set, searches use Google "
         "Places by default (results must not be stored)."
     ),
@@ -98,6 +100,46 @@ def list_restaurant_brands_nearby(
         r.list_nearby_brands,
         location=location, latitude=latitude, longitude=longitude,
         radius_meters=round(radius_miles * r.METERS_PER_MILE), include_cafes=include_cafes,
+    )
+
+
+@mcp.tool()
+def find_job_postings(
+    website: str,
+    business_name: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    radius_miles: float = 10.0,
+    city: str | None = None,
+    postcode: str | None = None,
+    max_age_days: int = 3,
+    max_pages: int = 12,
+    time_budget_seconds: float = 15.0,
+) -> dict[str, Any]:
+    """Find job openings a business posted recently on its own website or careers site.
+
+    Reads the schema.org JobPosting data that careers pages and hiring systems publish, on the
+    website and on up to 3 careers/jobs pages it links to. Honors robots.txt. Keeps postings dated
+    within max_age_days that haven't expired and, when a posting says where it is, are near the
+    given point, city or ZIP code. Undated postings are left out. Openings that a site shows only
+    with JavaScript can't be read; `pages_read` and `skipped` say what was checked.
+
+    Args:
+        website: The business's website, e.g. a `website` from search_nearby_restaurants.
+        business_name: The business's name, used when a posting doesn't name its employer.
+        latitude: Latitude of the business (or search point), to drop postings for far-away locations.
+        longitude: Longitude of the business (or search point).
+        radius_miles: How far from latitude/longitude a posting may be (default 10).
+        city: The business's city, used when a posting has an address but no coordinates.
+        postcode: The business's ZIP or postal code, used the same way.
+        max_age_days: Only postings posted within this many days (default 3, max 30).
+        max_pages: Most pages to read on the site (default 12, max 25).
+        time_budget_seconds: Stop reading pages after this long (default 15, max 60).
+    """
+    return _run(
+        jp.find_job_postings, website=website, business_name=business_name, latitude=latitude, longitude=longitude,
+        radius_miles=radius_miles, city=city, postcode=postcode, max_age_days=max_age_days, max_pages=max_pages,
+        time_budget_seconds=time_budget_seconds,
     )
 
 

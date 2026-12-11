@@ -10,6 +10,7 @@ It uses free [OpenStreetMap](https://www.openstreetmap.org) data (Nominatim for 
 | --- | --- |
 | `search_nearby_restaurants` | Restaurants near a `location` (or `latitude` + `longitude`), nearest first. Optional filters: `radius_miles` (default 1), `brand` (e.g. "Chipotle"), `cuisine` (e.g. "pizza"), `include_fast_food`, `include_cafes`, `limit`, and `provider` (`auto`, `osm`, or `google`). Each result has name, brand, type, cuisine, address, distance, coordinates, website, phone, hours, and an OpenStreetMap link. |
 | `list_restaurant_brands_nearby` | The franchises and chains in an area (default 3 miles), with the number of locations and the nearest one. Handy for building a franchise list for the job board. |
+| `find_job_postings` | Job openings a business posted recently on its own `website` (for example, a `website` from `search_nearby_restaurants`). Reads the schema.org JobPosting data that careers pages and hiring systems publish, on the site and on up to 3 careers or jobs pages it links to. Keeps postings dated within `max_age_days` (default 3) that haven't expired and, when a posting says where it is, are near `latitude`/`longitude` (within `radius_miles`), `city`, or `postcode`. Each posting has title, employer, date posted, age in days, employment type, pay, locations, and a link. |
 | `check_map_services` | Troubleshooting: tests the connection to each map server and reports the exact error, Python version, and certificate bundle. |
 
 Example prompts once it's connected:
@@ -17,6 +18,15 @@ Example prompts once it's connected:
 - "Which restaurant franchises are within 3 miles of 78701?"
 - "Find Starbucks and Chick-fil-A locations near Downtown Austin."
 - "List pizza places within 2 miles of 1600 Pennsylvania Ave, Washington DC."
+- "Which cafes near 78701 posted job openings in the last 3 days?"
+
+### How `find_job_postings` reads a website
+
+- It honors each site's robots.txt. If robots.txt can't be read because of a server error, the site is skipped.
+- It only reads public web addresses. Private, loopback, and link-local addresses are refused, including after a redirect, because websites come from map data that anyone can edit.
+- It reads at most `max_pages` pages (default 12) within `time_budget_seconds` (default 15), and at most 2 MB per page.
+- Postings without a date are left out, because their age can't be shown. `skipped` counts what was left out and why.
+- Openings that a site only shows with JavaScript, with no JobPosting data in the page, can't be found. `pages_read` lists what was checked.
 
 ## Install (anyone, any OS)
 
